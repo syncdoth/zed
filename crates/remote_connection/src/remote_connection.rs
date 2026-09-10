@@ -47,6 +47,7 @@ impl Drop for RemoteConnectionPrompt {
 pub struct RemoteConnectionModal {
     pub prompt: Entity<RemoteConnectionPrompt>,
     paths: Vec<PathBuf>,
+    is_tl_ade: bool,
     finished: bool,
 }
 
@@ -242,24 +243,33 @@ impl RemoteConnectionModal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (connection_string, nickname, is_wsl, is_devcontainer) = match connection_options {
-            RemoteConnectionOptions::Ssh(options) => (
-                options.connection_string(),
-                options.nickname.clone(),
-                false,
-                false,
-            ),
-            RemoteConnectionOptions::Wsl(options) => {
-                (options.distro_name.clone(), None, true, false)
-            }
-            RemoteConnectionOptions::Docker(options) => (options.name.clone(), None, false, true),
-            #[cfg(feature = "test-support")]
-            RemoteConnectionOptions::Mock(options) => {
-                (format!("mock-{}", options.id), None, false, false)
-            }
-            #[allow(unreachable_patterns)]
-            _ => unreachable!(),
-        };
+        let (connection_string, nickname, is_wsl, is_devcontainer, is_tl_ade) =
+            match connection_options {
+                RemoteConnectionOptions::Ssh(options) => (
+                    options.connection_string(),
+                    options.nickname.clone(),
+                    false,
+                    false,
+                    false,
+                ),
+                RemoteConnectionOptions::Wsl(options) => {
+                    (options.distro_name.clone(), None, true, false, false)
+                }
+                RemoteConnectionOptions::Docker(options) => {
+                    (options.name.clone(), None, false, true, false)
+                }
+                RemoteConnectionOptions::TlAde(options) => (
+                    format!("tl-ade / {}", options.owner),
+                    None,
+                    false,
+                    false,
+                    true,
+                ),
+                #[cfg(feature = "test-support")]
+                RemoteConnectionOptions::Mock(options) => {
+                    (format!("mock-{}", options.id), None, false, false, false)
+                }
+            };
         Self {
             prompt: cx.new(|cx| {
                 RemoteConnectionPrompt::new(
@@ -273,6 +283,7 @@ impl RemoteConnectionModal {
             }),
             finished: false,
             paths,
+            is_tl_ade,
         }
     }
 
@@ -304,6 +315,7 @@ pub struct SshConnectionHeader {
     pub nickname: Option<SharedString>,
     pub is_wsl: bool,
     pub is_devcontainer: bool,
+    pub is_tl_ade: bool,
 }
 
 impl RenderOnce for SshConnectionHeader {
@@ -323,6 +335,8 @@ impl RenderOnce for SshConnectionHeader {
             IconName::Linux
         } else if self.is_devcontainer {
             IconName::Box
+        } else if self.is_tl_ade {
+            IconName::Terminal
         } else {
             IconName::Server
         };
@@ -368,6 +382,7 @@ impl Render for RemoteConnectionModal {
         let connection_string = self.prompt.read(cx).connection_string.clone();
         let is_wsl = self.prompt.read(cx).is_wsl;
         let is_devcontainer = self.prompt.read(cx).is_devcontainer;
+        let is_tl_ade = self.is_tl_ade;
 
         let theme = cx.theme().clone();
         let body_color = theme.colors().editor_background;
@@ -388,6 +403,7 @@ impl Render for RemoteConnectionModal {
                     nickname,
                     is_wsl,
                     is_devcontainer,
+                    is_tl_ade,
                 }
                 .render(window, cx),
             )

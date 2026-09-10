@@ -2266,6 +2266,7 @@ fn parse_url_arg(arg: &str, cx: &App) -> String {
                 || arg.starts_with("zed://")
                 || arg.starts_with("zed-cli://")
                 || arg.starts_with("ssh://")
+                || arg.starts_with("tl-ade://")
                 || parse_zed_link(arg, cx).is_some()
             {
                 arg.into()

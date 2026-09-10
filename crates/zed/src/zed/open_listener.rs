@@ -19,7 +19,7 @@ use gpui::{App, AsyncApp, Global, TaskExt, WindowHandle};
 use onboarding::FIRST_OPEN;
 use onboarding::show_onboarding_view;
 use recent_projects::{RemoteSettings, navigate_to_positions, open_remote_project};
-use remote::{RemoteConnectionOptions, WslConnectionOptions};
+use remote::{RemoteConnectionOptions, TlAdeConnectionOptions, WslConnectionOptions};
 use settings::Settings;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -194,6 +194,8 @@ impl OpenRequest {
                 this.parse_git_commit_url(commit_path)?
             } else if url.starts_with("ssh://") {
                 this.parse_ssh_file_path(&url, cx)?
+            } else if url.starts_with("tl-ade://") {
+                this.parse_tl_ade_file_path(&url)?
             } else if let Some(zed_link) = parse_zed_link(&url, cx) {
                 match zed_link {
                     ZedLink::Channel { channel_id } => {
@@ -320,6 +322,38 @@ impl OpenRequest {
         if let Some(ssh_connection) = &self.remote_connection {
             anyhow::ensure!(
                 *ssh_connection == connection_options,
+                "cannot open multiple different remote connections"
+            );
+        }
+        self.remote_connection = Some(connection_options);
+        self.parse_file_path(url.path());
+        Ok(())
+    }
+
+    fn parse_tl_ade_file_path(&mut self, file: &str) -> Result<()> {
+        let url = url::Url::parse(file).with_context(|| format!("invalid tl-ade url: {file}"))?;
+        anyhow::ensure!(
+            url.scheme() == "tl-ade"
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.port().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "invalid tl-ade url: {file}"
+        );
+        let owner = url
+            .host_str()
+            .with_context(|| format!("missing owner in tl-ade url: {file}"))?;
+        anyhow::ensure!(!owner.is_empty(), "missing owner in tl-ade url: {file}");
+        let owner = urlencoding::decode(owner)?.into_owned();
+        let connection_options = RemoteConnectionOptions::TlAde(TlAdeConnectionOptions::new(owner));
+        anyhow::ensure!(
+            self.open_paths.is_empty() || self.remote_connection.is_some(),
+            "cannot open both local and tl-ade paths"
+        );
+        if let Some(remote_connection) = &self.remote_connection {
+            anyhow::ensure!(
+                *remote_connection == connection_options,
                 "cannot open multiple different remote connections"
             );
         }
@@ -1170,7 +1204,7 @@ mod tests {
     use futures::poll;
     use gpui::{AppContext as _, TestAppContext, UpdateGlobal as _};
     use language::LineEnding;
-    use remote::SshConnectionOptions;
+    use remote::{SshConnectionOptions, TlAdeConnectionOptions};
     use rope::Rope;
     use serde_json::json;
     use session::Session;
@@ -1310,6 +1344,32 @@ mod tests {
         for (input, expected_url, host, username, port, path) in cases {
             assert_ssh_parse(cx, input, expected_url, host, username, port, path);
         }
+    }
+
+    #[gpui::test]
+    fn test_parse_tl_ade_url(cx: &mut TestAppContext) {
+        let _app_state = init_test(cx);
+        let request = cx.update(|cx| {
+            OpenRequest::parse(
+                RawOpenRequest {
+                    urls: vec![
+                        "tl-ade://sam-choi/~/code/my%20project".into(),
+                        "tl-ade://sam-choi/tmp/file".into(),
+                    ],
+                    ..Default::default()
+                },
+                cx,
+            )
+            .expect("tl-ade URL should parse")
+        });
+
+        assert_eq!(
+            request.remote_connection,
+            Some(RemoteConnectionOptions::TlAde(TlAdeConnectionOptions::new(
+                "sam-choi"
+            )))
+        );
+        assert_eq!(request.open_paths, vec!["/~/code/my project", "/tmp/file"]);
     }
 
     #[gpui::test]

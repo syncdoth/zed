@@ -119,6 +119,7 @@ fn split_paths_and_urls(paths_or_urls: &[String]) -> (Vec<String>, Vec<String>) 
             || path.starts_with("https://")
             || path.starts_with("file://")
             || path.starts_with("ssh://")
+            || path.starts_with("tl-ade://")
         {
             urls.push(path.clone());
         } else {

@@ -11547,6 +11547,9 @@ fn matches_remote_location(
             RemoteConnectionOptions::Docker(connection),
             RemoteConnectionOptions::Docker(requested),
         ) => connection.container_id == requested.container_id,
+        (RemoteConnectionOptions::TlAde(_), RemoteConnectionOptions::TlAde(_)) => {
+            connection.identity() == requested.identity()
+        }
         #[cfg(any(test, feature = "test-support"))]
         (RemoteConnectionOptions::Mock(connection), RemoteConnectionOptions::Mock(requested)) => {
             connection.id == requested.id

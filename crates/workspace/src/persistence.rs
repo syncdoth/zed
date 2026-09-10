@@ -30,7 +30,7 @@ use project::{
 use language::{LanguageName, Toolchain, ToolchainScope};
 use remote::{
     DockerConnectionOptions, RemoteConnectionIdentity, RemoteConnectionOptions,
-    SshConnectionOptions, WslConnectionOptions,
+    SshConnectionOptions, TlAdeConnectionOptions, WslConnectionOptions,
 };
 use serde::{Deserialize, Serialize};
 use sqlez::{
@@ -1134,6 +1134,9 @@ impl Domain for WorkspaceDb {
             DROP TABLE trusted_worktrees;
             ALTER TABLE trusted_worktrees_2 RENAME TO trusted_worktrees;
         ),
+        sql!(
+            ALTER TABLE remote_connections ADD COLUMN command TEXT;
+        ),
     ];
 
     // Allow recovering from bad migration that was initially shipped to nightly
@@ -1777,6 +1780,7 @@ impl WorkspaceDb {
         let mut container_id = None;
         let mut use_podman = None;
         let mut remote_env = None;
+        let mut command = None;
 
         match options {
             RemoteConnectionOptions::Ssh(options) => {
@@ -1798,6 +1802,12 @@ impl WorkspaceDb {
                 use_podman = Some(options.use_podman);
                 remote_env = serde_json::to_string(&options.remote_env).ok();
             }
+            RemoteConnectionOptions::TlAde(options) => {
+                kind = RemoteConnectionKind::TlAde;
+                host = Some(Cow::Borrowed(options.owner.as_str()));
+                user = None;
+                command = Some(options.command.as_str());
+            }
             #[cfg(any(test, feature = "test-support"))]
             RemoteConnectionOptions::Mock(options) => {
                 kind = RemoteConnectionKind::Ssh;
@@ -1817,6 +1827,7 @@ impl WorkspaceDb {
             container_id,
             use_podman,
             remote_env.as_deref(),
+            command,
         )
     }
 
@@ -1831,6 +1842,7 @@ impl WorkspaceDb {
         container_id: Option<&str>,
         use_podman: Option<bool>,
         remote_env: Option<&str>,
+        command: Option<&str>,
     ) -> Result<RemoteConnectionId> {
         if let Some(id) = this.select_row_bound(sql!(
             SELECT id
@@ -1865,8 +1877,9 @@ impl WorkspaceDb {
                     name,
                     container_id,
                     use_podman,
-                    remote_env
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    remote_env,
+                    command
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                 RETURNING id
             ))?((
                 kind.serialize(),
@@ -1878,6 +1891,7 @@ impl WorkspaceDb {
                 container_id,
                 use_podman,
                 remote_env,
+                command,
             ))?
             .context("failed to insert remote project")?;
             Ok(RemoteConnectionId(id))
@@ -1993,41 +2007,52 @@ impl WorkspaceDb {
     }
 
     fn remote_connections(&self) -> Result<HashMap<RemoteConnectionId, RemoteConnectionOptions>> {
-        Ok(self.select(sql!(
+        let rows = self.select(sql!(
             SELECT
-                id, kind, host, port, user, distro, container_id, name, use_podman, remote_env
+                id, kind, host, port, user, distro, container_id, name, use_podman, remote_env, command
             FROM
                 remote_connections
-        ))?()?
-        .into_iter()
-        .filter_map(
-            |(id, kind, host, port, user, distro, container_id, name, use_podman, remote_env)| {
-                Some((
-                    RemoteConnectionId(id),
-                    Self::remote_connection_from_row(
-                        kind,
-                        host,
-                        port,
-                        user,
-                        distro,
-                        container_id,
-                        name,
-                        use_podman,
-                        remote_env,
-                    )?,
-                ))
-            },
-        )
-        .collect())
+        ))?()?;
+        let mut connections = HashMap::default();
+        for (
+            id,
+            kind,
+            host,
+            port,
+            user,
+            distro,
+            container_id,
+            name,
+            use_podman,
+            (remote_env, command),
+        ) in rows
+        {
+            let Some(options) = Self::remote_connection_from_row(
+                kind,
+                host,
+                port,
+                user,
+                distro,
+                container_id,
+                name,
+                use_podman,
+                remote_env,
+                command,
+            ) else {
+                continue;
+            };
+            connections.insert(RemoteConnectionId(id), options);
+        }
+        Ok(connections)
     }
 
     pub(crate) fn remote_connection(
         &self,
         id: RemoteConnectionId,
     ) -> Result<RemoteConnectionOptions> {
-        let (kind, host, port, user, distro, container_id, name, use_podman, remote_env) =
+        let (kind, host, port, user, distro, container_id, name, use_podman, remote_env, command) =
             self.select_row_bound(sql!(
-                SELECT kind, host, port, user, distro, container_id, name, use_podman, remote_env
+                SELECT kind, host, port, user, distro, container_id, name, use_podman, remote_env, command
                 FROM remote_connections
                 WHERE id = ?
             ))?(id.0)?
@@ -2042,6 +2067,7 @@ impl WorkspaceDb {
             name,
             use_podman,
             remote_env,
+            command,
         )
         .context("invalid remote_connection row")
     }
@@ -2056,6 +2082,7 @@ impl WorkspaceDb {
         name: Option<String>,
         use_podman: Option<bool>,
         remote_env: Option<String>,
+        command: Option<String>,
     ) -> Option<RemoteConnectionOptions> {
         match RemoteConnectionKind::deserialize(&kind)? {
             RemoteConnectionKind::Wsl => Some(RemoteConnectionOptions::Wsl(WslConnectionOptions {
@@ -2079,6 +2106,14 @@ impl WorkspaceDb {
                     use_podman: use_podman?,
                     remote_env,
                 }))
+            }
+            RemoteConnectionKind::TlAde => {
+                let owner = host?;
+                let mut options = TlAdeConnectionOptions::new(owner);
+                if let Some(command) = command.filter(|command| !command.is_empty()) {
+                    options.command = command;
+                }
+                Some(RemoteConnectionOptions::TlAde(options))
             }
         }
     }
@@ -2832,6 +2867,12 @@ fn remote_identity_columns(
             Some(remote_user.to_string()),
             None,
         ),
+        Some(RemoteConnectionIdentity::TlAde { owner }) => (
+            Some(RemoteConnectionKind::TlAde.serialize()),
+            Some(owner.to_string()),
+            None,
+            None,
+        ),
         #[cfg(any(test, feature = "test-support"))]
         Some(RemoteConnectionIdentity::Mock { id }) => {
             (Some("mock"), Some(id.to_string()), None, None)
@@ -2869,6 +2910,7 @@ fn remote_identity_from_columns(
             container_id: host,
             remote_user: user?,
         },
+        RemoteConnectionKind::TlAde => RemoteConnectionIdentity::TlAde { owner: host },
     };
     Some(Some(identity))
 }
@@ -5252,6 +5294,29 @@ mod tests {
             .into_iter()
             .collect::<HashMap<_, _>>(),
         );
+    }
+
+    #[gpui::test]
+    async fn test_get_or_create_tl_ade_connection() {
+        let db = WorkspaceDb::open_test_db("test_get_or_create_tl_ade_connection").await;
+        let options = RemoteConnectionOptions::TlAde(TlAdeConnectionOptions {
+            owner: "sam-choi".to_string(),
+            command: "/opt/tl-ade".to_string(),
+        });
+        let id = db
+            .get_or_create_remote_connection(options.clone())
+            .await
+            .expect("tl-ade connection should be stored");
+        let same_identity = db
+            .get_or_create_remote_connection(RemoteConnectionOptions::TlAde(
+                TlAdeConnectionOptions::new("sam-choi"),
+            ))
+            .await
+            .expect("tl-ade identity should be stable");
+
+        assert_eq!(id, same_identity);
+        assert_eq!(db.remote_connection(id).unwrap(), options);
+        assert_eq!(db.remote_connections().unwrap().get(&id), Some(&options));
     }
 
     #[gpui::test]

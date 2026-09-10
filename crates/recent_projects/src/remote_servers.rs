@@ -161,6 +161,7 @@ enum ProjectPickerData {
     Ssh {
         connection_string: SharedString,
         nickname: Option<SharedString>,
+        is_tl_ade: bool,
     },
     Wsl {
         distro_name: SharedString,
@@ -408,6 +409,7 @@ impl ProjectPicker {
             RemoteConnectionOptions::Ssh(connection) => ProjectPickerData::Ssh {
                 connection_string: connection.connection_string().into(),
                 nickname: connection.nickname.clone().map(|nick| nick.into()),
+                is_tl_ade: false,
             },
             RemoteConnectionOptions::Wsl(connection) => ProjectPickerData::Wsl {
                 distro_name: connection.distro_name.clone().into(),
@@ -416,11 +418,18 @@ impl ProjectPicker {
                 // Not implemented as a project picker at this time
                 connection_string: "".into(),
                 nickname: None,
+                is_tl_ade: false,
+            },
+            RemoteConnectionOptions::TlAde(options) => ProjectPickerData::Ssh {
+                connection_string: format!("tl-ade / {}", options.owner).into(),
+                nickname: None,
+                is_tl_ade: true,
             },
             #[cfg(any(test, feature = "test-support"))]
             RemoteConnectionOptions::Mock(options) => ProjectPickerData::Ssh {
                 connection_string: format!("mock-{}", options.id).into(),
                 nickname: None,
+                is_tl_ade: false,
             },
         };
         let _path_task = cx
@@ -575,12 +584,14 @@ impl gpui::Render for ProjectPicker {
                 ProjectPickerData::Ssh {
                     connection_string,
                     nickname,
+                    is_tl_ade,
                 } => SshConnectionHeader {
                     connection_string: connection_string.clone(),
                     paths: Default::default(),
                     nickname: nickname.clone(),
                     is_wsl: false,
                     is_devcontainer: false,
+                    is_tl_ade: *is_tl_ade,
                 }
                 .render(window, cx),
                 ProjectPickerData::Wsl { distro_name } => SshConnectionHeader {
@@ -589,6 +600,7 @@ impl gpui::Render for ProjectPicker {
                     nickname: None,
                     is_wsl: true,
                     is_devcontainer: false,
+                    is_tl_ade: false,
                 }
                 .render(window, cx),
             })
@@ -2611,6 +2623,7 @@ impl RemoteServerProjects {
                         nickname: connection.nickname.clone().map(|s| s.into()),
                         is_wsl: false,
                         is_devcontainer: false,
+                        is_tl_ade: false,
                     }
                     .render(window, cx)
                     .into_any_element(),
@@ -2620,6 +2633,7 @@ impl RemoteServerProjects {
                         nickname: None,
                         is_wsl: true,
                         is_devcontainer: false,
+                        is_tl_ade: false,
                     }
                     .render(window, cx)
                     .into_any_element(),
@@ -2946,6 +2960,7 @@ impl RemoteServerProjects {
                     nickname,
                     is_wsl: false,
                     is_devcontainer: false,
+                    is_tl_ade: false,
                 }
                 .render(window, cx),
             )

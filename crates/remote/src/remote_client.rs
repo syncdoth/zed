@@ -8,6 +8,7 @@ use crate::{
     transport::{
         docker::{DockerConnectionOptions, DockerExecConnection},
         ssh::SshRemoteConnection,
+        tl_ade::{TlAdeConnectionOptions, TlAdeRemoteConnection},
         wsl::{WslConnectionOptions, WslRemoteConnection},
     },
 };
@@ -1362,6 +1363,11 @@ impl ConnectionPool {
                                 .await
                                 .map(|connection| Arc::new(connection) as Arc<dyn RemoteConnection>)
                         }
+                        RemoteConnectionOptions::TlAde(opts) => {
+                            TlAdeRemoteConnection::new(opts, delegate, cx)
+                                .await
+                                .map(|connection| Arc::new(connection) as Arc<dyn RemoteConnection>)
+                        }
                         #[cfg(any(test, feature = "test-support"))]
                         RemoteConnectionOptions::Mock(opts) => match cx.update(|cx| {
                             cx.default_global::<crate::transport::mock::MockConnectionRegistry>()
@@ -1409,6 +1415,7 @@ pub enum RemoteConnectionOptions {
     Ssh(SshConnectionOptions),
     Wsl(WslConnectionOptions),
     Docker(DockerConnectionOptions),
+    TlAde(TlAdeConnectionOptions),
     #[cfg(any(test, feature = "test-support"))]
     Mock(crate::transport::mock::MockConnectionOptions),
 }
@@ -1439,6 +1446,7 @@ impl RemoteConnectionOptions {
                 "docker:{}@{}:{}",
                 options.remote_user, options.name, options.container_id
             ),
+            Self::TlAde(options) => format!("tl-ade:{}", options.owner),
             #[cfg(any(test, feature = "test-support"))]
             Self::Mock(options) => format!("mock:{}", options.id),
         }
@@ -1458,6 +1466,7 @@ impl RemoteConnectionOptions {
                     opts.name.clone()
                 }
             }
+            RemoteConnectionOptions::TlAde(opts) => format!("tl-ade / {}", opts.owner),
             #[cfg(any(test, feature = "test-support"))]
             RemoteConnectionOptions::Mock(opts) => format!("mock-{}", opts.id),
         }
@@ -1476,6 +1485,7 @@ impl RemoteConnectionOptions {
                     "docker"
                 }
             }
+            RemoteConnectionOptions::TlAde(_) => "tl-ade",
             #[cfg(any(test, feature = "test-support"))]
             RemoteConnectionOptions::Mock(_) => "mock",
         }
@@ -1486,6 +1496,7 @@ impl RemoteConnectionOptions {
             RemoteConnectionOptions::Ssh(opts) => opts.host.to_string(),
             RemoteConnectionOptions::Wsl(opts) => opts.distro_name.clone(),
             RemoteConnectionOptions::Docker(opts) => opts.name.clone(),
+            RemoteConnectionOptions::TlAde(opts) => opts.owner.clone(),
             #[cfg(any(test, feature = "test-support"))]
             RemoteConnectionOptions::Mock(opts) => format!("mock-{}", opts.id),
         }
@@ -2139,6 +2150,11 @@ mod tests {
             })
             .connection_type(),
             "podman"
+        );
+        assert_eq!(
+            RemoteConnectionOptions::TlAde(TlAdeConnectionOptions::new("sam-choi"))
+                .connection_type(),
+            "tl-ade"
         );
     }
 

@@ -17,8 +17,13 @@ pub enum RemoteConnectionIdentity<'a> {
         container_id: Cow<'a, str>,
         remote_user: Cow<'a, str>,
     },
+    TlAde {
+        owner: Cow<'a, str>,
+    },
     #[cfg(any(test, feature = "test-support"))]
-    Mock { id: u64 },
+    Mock {
+        id: u64,
+    },
 }
 
 impl RemoteConnectionIdentity<'_> {
@@ -44,6 +49,9 @@ impl RemoteConnectionIdentity<'_> {
                 container_id: Cow::Owned(container_id.into_owned()),
                 remote_user: Cow::Owned(remote_user.into_owned()),
             },
+            Self::TlAde { owner } => RemoteConnectionIdentity::TlAde {
+                owner: Cow::Owned(owner.into_owned()),
+            },
             #[cfg(any(test, feature = "test-support"))]
             Self::Mock { id } => RemoteConnectionIdentity::Mock { id },
         }
@@ -66,6 +74,9 @@ impl<'a> From<&'a RemoteConnectionOptions> for RemoteConnectionIdentity<'a> {
                 container_id: Cow::Borrowed(&options.container_id),
                 remote_user: Cow::Borrowed(&options.remote_user),
             },
+            RemoteConnectionOptions::TlAde(options) => Self::TlAde {
+                owner: Cow::Borrowed(&options.owner),
+            },
             #[cfg(any(test, feature = "test-support"))]
             RemoteConnectionOptions::Mock(options) => Self::Mock { id: options.id },
         }
@@ -78,7 +89,7 @@ mod tests {
 
     use crate::{
         DockerConnectionOptions, RemoteConnectionOptions, SshConnectionOptions,
-        WslConnectionOptions,
+        TlAdeConnectionOptions, WslConnectionOptions,
     };
 
     #[test]
@@ -161,5 +172,27 @@ mod tests {
         });
 
         assert_eq!(left.identity(), right.identity());
+    }
+
+    #[test]
+    fn tl_ade_identity_is_keyed_by_owner() {
+        let left = RemoteConnectionOptions::TlAde(TlAdeConnectionOptions {
+            owner: "sam-choi".to_string(),
+            command: "tl-ade".to_string(),
+        });
+        let right = RemoteConnectionOptions::TlAde(TlAdeConnectionOptions {
+            owner: "sam-choi".to_string(),
+            command: "/opt/tl-ade".to_string(),
+        });
+        let other = RemoteConnectionOptions::TlAde(TlAdeConnectionOptions::new("another-owner"));
+
+        assert_eq!(left.identity(), right.identity());
+        assert_ne!(left.identity(), other.identity());
+        assert_eq!(
+            left.identity().into_owned(),
+            crate::RemoteConnectionIdentity::TlAde {
+                owner: "sam-choi".into(),
+            },
+        );
     }
 }
