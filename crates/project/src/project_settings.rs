@@ -688,8 +688,9 @@ pub struct BranchPickerSettings {
     pub show_author_name: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitGraphSettings {
+    pub hidden_branch_prefixes: Vec<String>,
     pub show_local_branches: bool,
     pub show_remote_branches: bool,
     pub show_tags: bool,
@@ -807,8 +808,12 @@ impl Settings for ProjectSettings {
                 date_style: git.stash_picker.unwrap().date_style.unwrap(),
             },
             graph: {
-                let graph = git.graph.unwrap();
+                let graph = git.graph.as_ref().unwrap();
                 GitGraphSettings {
+                    hidden_branch_prefixes: graph
+                        .hidden_branch_prefixes
+                        .clone()
+                        .unwrap_or_default(),
                     show_local_branches: graph.show_local_branches.unwrap(),
                     show_remote_branches: graph.show_remote_branches.unwrap(),
                     show_tags: graph.show_tags.unwrap(),

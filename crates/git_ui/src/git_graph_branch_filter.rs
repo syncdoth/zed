@@ -1,12 +1,14 @@
 use std::{collections::HashSet, ops::Range, sync::Arc};
 
 use editor::{Editor, EditorEvent};
-use git::repository::Branch;
+use git::repository::{Branch, GraphRefFilter};
 use gpui::{
     App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, ListSizingBehavior,
     Subscription, WeakEntity, Window, uniform_list,
 };
 use menu::Cancel;
+use project::{Fs, project_settings::ProjectSettings};
+use settings::{Settings, update_settings_file};
 use ui::{Checkbox, Divider, ToggleState, prelude::*};
 use util::ResultExt as _;
 
@@ -23,6 +25,7 @@ pub struct GitGraphBranchFilter {
     show_local_branches: bool,
     show_remote_branches: bool,
     query_editor: Entity<Editor>,
+    prefix_editor: Entity<Editor>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -43,8 +46,15 @@ impl GitGraphBranchFilter {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let prefixes = &ProjectSettings::get_global(cx)
+            .git
+            .graph
+            .hidden_branch_prefixes;
+        let filter = GraphRefFilter::default().with_hidden_branch_prefixes(prefixes);
+        let prefix_text = prefixes.join(" ");
         let branches = branches
             .into_iter()
+            .filter(|branch| !filter.hides_ref(&branch.ref_name))
             .map(|branch| {
                 let name = SharedString::from(branch.name().to_string());
                 let is_remote = branch.is_remote();
@@ -62,6 +72,12 @@ impl GitGraphBranchFilter {
             editor.set_placeholder_text("Filter branches…", window, cx);
             editor
         });
+        let prefix_editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("archive/* backup/*", window, cx);
+            editor.set_text(prefix_text, window, cx);
+            editor
+        });
         let _subscriptions = vec![cx.subscribe(&query_editor, |_, _, _: &EditorEvent, cx| {
             cx.notify();
         })];
@@ -73,6 +89,7 @@ impl GitGraphBranchFilter {
             show_local_branches,
             show_remote_branches,
             query_editor,
+            prefix_editor,
             _subscriptions,
         }
     }
@@ -126,6 +143,25 @@ impl GitGraphBranchFilter {
                 git_graph.apply_branch_selection(selected_refs, cx);
             })
             .log_err();
+    }
+
+    fn apply_prefixes(&self, cx: &mut Context<Self>) {
+        let prefixes: Vec<String> = self
+            .prefix_editor
+            .read(cx)
+            .text(cx)
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        update_settings_file(<dyn Fs>::global(cx), cx, move |settings, _| {
+            settings
+                .git
+                .get_or_insert_default()
+                .graph
+                .get_or_insert_default()
+                .hidden_branch_prefixes = Some(prefixes);
+        });
+        cx.emit(DismissEvent);
     }
 
     fn toggle(&mut self, ref_name: SharedString, cx: &mut Context<Self>) {
@@ -254,6 +290,28 @@ impl Render for GitGraphBranchFilter {
                 .with_sizing_behavior(ListSizingBehavior::Infer)
                 .max_h_80()
                 .py_0p5(),
+            )
+            .child(Divider::horizontal())
+            .child(
+                v_flex()
+                    .p_1p5()
+                    .gap_1()
+                    .child(Label::new("Hide prefixes").size(LabelSize::Small))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .on_action(
+                                cx.listener(|this, _: &menu::Confirm, _, cx| {
+                                    this.apply_prefixes(cx)
+                                }),
+                            )
+                            .child(div().flex_1().min_w_0().child(self.prefix_editor.clone()))
+                            .child(
+                                Button::new("apply-hidden-prefixes", "Apply").on_click(
+                                    cx.listener(|this, _, _, cx| this.apply_prefixes(cx)),
+                                ),
+                            ),
+                    ),
             )
     }
 }

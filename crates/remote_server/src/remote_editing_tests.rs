@@ -4731,7 +4731,7 @@ async fn test_remote_search_commits_streams_proto_chunks(
                     local_branches: Some(true),
                     remote_branches: Some(true),
                     tags: Some(true),
-                    additional_root: None,
+                    ..Default::default()
                 })),
             }),
             query: "needle".to_string(),

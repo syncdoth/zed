@@ -758,6 +758,8 @@ message GitLogSourceAll {
   optional bool remote_branches = 2;
   optional bool tags = 3;
   optional string additional_root = 4;
+  repeated string selected_refs = 5;
+  repeated string hidden_branch_prefixes = 6;
 }
 
 message GitLogSource {

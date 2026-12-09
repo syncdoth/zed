@@ -738,6 +738,7 @@ pub struct GraphRefFilter {
     local_branches: bool,
     remote_branches: bool,
     tags: bool,
+    hidden_branch_prefixes: Arc<[SharedString]>,
     selected_refs: Option<Arc<[SharedString]>>,
     additional_root: Option<Oid>,
 }
@@ -748,6 +749,7 @@ impl GraphRefFilter {
             local_branches: options.local_branches,
             remote_branches: options.remote_branches,
             tags: options.tags,
+            hidden_branch_prefixes: Arc::default(),
             selected_refs: None,
             additional_root: None,
         }
@@ -763,6 +765,50 @@ impl GraphRefFilter {
 
     pub fn tags(&self) -> bool {
         self.tags
+    }
+
+    pub fn with_hidden_branch_prefixes(
+        &self,
+        prefixes: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Self {
+        let mut prefixes: Vec<SharedString> = prefixes
+            .into_iter()
+            .filter_map(|prefix| {
+                let prefix = prefix.as_ref().trim().trim_end_matches('*');
+                (!prefix.is_empty()).then(|| SharedString::from(prefix.to_owned()))
+            })
+            .collect();
+        prefixes.sort_unstable();
+        prefixes.dedup();
+        Self {
+            hidden_branch_prefixes: prefixes.into(),
+            ..self.clone()
+        }
+    }
+
+    pub fn hidden_branch_prefixes(&self) -> &[SharedString] {
+        &self.hidden_branch_prefixes
+    }
+
+    pub fn hides_branch(&self, name: &str, remote: bool) -> bool {
+        let name = if remote {
+            name.split_once('/').map_or(name, |(_, branch)| branch)
+        } else {
+            name
+        };
+        self.hidden_branch_prefixes
+            .iter()
+            .any(|prefix| name.starts_with(prefix.as_str()))
+    }
+
+    pub fn hides_ref(&self, reference: &str) -> bool {
+        if let Some(name) = reference.strip_prefix("refs/heads/") {
+            self.hides_branch(name, false)
+        } else {
+            reference
+                .strip_prefix("refs/remotes/")
+                .is_some_and(|name| self.hides_branch(name, true))
+        }
     }
 
     pub fn with_selected_refs(
@@ -3457,14 +3503,16 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary();
 
         async move {
-            let log_source_args = log_source.get_args();
-            let mut git_log_command = vec!["log", GRAPH_COMMIT_FORMAT, log_order.as_arg()];
-            git_log_command.extend(log_source_args.iter().map(|arg| arg.as_ref()));
-            let mut command = git.build_command(&git_log_command);
-            command.stdout(Stdio::piped());
-            command.stderr(Stdio::piped());
-
-            let mut child = command.spawn()?;
+            let Some(mut child) = git
+                .spawn_graph_log(
+                    &log_source,
+                    &["log", GRAPH_COMMIT_FORMAT, log_order.as_arg()],
+                    Stdio::piped(),
+                )
+                .await?
+            else {
+                return Ok(());
+            };
             let stdout = child.stdout.take().context("failed to get stdout")?;
             let stderr = child.stderr.take().context("failed to get stderr")?;
             let mut reader = BufReader::new(stdout);
@@ -3529,7 +3577,6 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary();
 
         async move {
-            let log_source_args = log_source.get_args();
             let mut args = vec!["log", SEARCH_COMMIT_FORMAT];
             let hash_query = commit_hash_search_query(search_args.query.as_str())
                 .map(|query| query.to_ascii_lowercase());
@@ -3545,12 +3592,12 @@ impl GitRepository for RealGitRepository {
                 args.push(search_args.query.as_str());
             }
 
-            args.extend(log_source_args.iter().map(|arg| arg.as_ref()));
-            let mut command = git.build_command(&args);
-            command.stdout(Stdio::piped());
-            command.stderr(Stdio::null());
-
-            let mut child = command.spawn()?;
+            let Some(mut child) = git
+                .spawn_graph_log(&log_source, &args, Stdio::null())
+                .await?
+            else {
+                return Ok(());
+            };
             let stdout = child.stdout.take().context("failed to get stdout")?;
             let mut reader = BufReader::new(stdout);
 
@@ -3932,6 +3979,79 @@ impl GitBinary {
         delete_temp_index.abort();
 
         Ok(result)
+    }
+
+    async fn spawn_graph_log(
+        &self,
+        source: &LogSource,
+        args: &[&str],
+        stderr: Stdio,
+    ) -> Result<Option<util::command::Child>> {
+        let mut command = self.build_command(args);
+        command.stdout(Stdio::piped()).stderr(stderr);
+        let filter = match source {
+            LogSource::All(filter) if !filter.hidden_branch_prefixes().is_empty() => filter,
+            _ => {
+                command.args(source.get_args().iter().map(|arg| arg.as_ref()));
+                return Ok(Some(command.spawn()?));
+            }
+        };
+
+        let refs = self
+            .run(&[
+                "for-each-ref",
+                "--format=%(objectname)%09%(refname)%09%(symref)%09%(HEAD)",
+                "refs/heads",
+                "refs/remotes",
+                "refs/tags",
+            ])
+            .await?;
+        let mut attached = false;
+        let mut roots = String::new();
+        for line in refs.lines() {
+            let mut fields = line.split('\t');
+            let (Some(oid), Some(name), Some(target), Some(head)) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                bail!("unexpected git for-each-ref output");
+            };
+            attached |= head == "*";
+            let included = match filter.selected_refs() {
+                Some(selected) => selected
+                    .binary_search_by(|reference| reference.as_str().cmp(name))
+                    .is_ok(),
+                None if name.starts_with("refs/heads/") => filter.local_branches(),
+                None if name.starts_with("refs/remotes/") => filter.remote_branches(),
+                None => filter.tags(),
+            };
+            if included && !filter.hides_ref(name) && !filter.hides_ref(target) {
+                roots.push_str(oid);
+                roots.push('\n');
+            }
+        }
+        if let Some(root) = filter.additional_root() {
+            roots.push_str(&root.to_string());
+            roots.push('\n');
+        }
+        // An attached HEAD must follow the same rule as its branch. A detached
+        // HEAD is an independent root, as in the unfiltered graph.
+        let include_head = !attached && filter.local_branches() && filter.selected_refs().is_none();
+        if roots.is_empty() && !include_head {
+            return Ok(None);
+        }
+        command.args(["--ignore-missing", "--stdin"]);
+        if include_head {
+            command.arg("HEAD");
+        }
+        command.arg("--").stdin(Stdio::piped());
+        let mut child = command.spawn()?;
+        child
+            .stdin
+            .take()
+            .context("missing git log stdin")?
+            .write_all(roots.as_bytes())
+            .await?;
+        Ok(Some(child))
     }
 
     fn path_for_index_id(&self, id: Uuid) -> PathBuf {
@@ -7243,6 +7363,87 @@ mod tests {
         let graph = graph_commits(LogSource::default()).await;
         assert!(graph.contains(&branch_sha));
         assert!(!graph.contains(&hidden_sha));
+
+        let filtered =
+            GraphRefFilter::default().with_hidden_branch_prefixes(["archive/*", "backup/"]);
+        let hidden_local = "refs/heads/archive/old";
+        let hidden_remote = "refs/remotes/origin/backup/old";
+        for name in [hidden_local, hidden_remote] {
+            repo.update_ref(name.into(), hidden_sha.to_string())
+                .await
+                .unwrap();
+        }
+        git.run(&["symbolic-ref", "HEAD", hidden_local])
+            .await
+            .unwrap();
+        git.run(&["symbolic-ref", "refs/remotes/origin/HEAD", hidden_remote])
+            .await
+            .unwrap();
+
+        let source = LogSource::All(filtered.clone());
+        assert_eq!(
+            graph_commits(source.clone()).await,
+            HashSet::from([branch_sha])
+        );
+        let (sender, receiver) = smol::channel::unbounded();
+        repo.search_commits(
+            source,
+            SearchCommitArgs {
+                query: "commit".into(),
+                case_sensitive: false,
+            },
+            sender,
+        )
+        .await
+        .unwrap();
+        assert_eq!(receiver.try_recv().unwrap(), branch_sha);
+        assert!(receiver.try_recv().is_err());
+
+        let hidden_selection =
+            filtered.with_selected_refs([hidden_local.into(), hidden_remote.into()]);
+        assert!(
+            graph_commits(LogSource::All(hidden_selection))
+                .await
+                .is_empty()
+        );
+        assert!(
+            graph_commits(LogSource::All(filtered.with_additional_root(hidden_sha)))
+                .await
+                .contains(&hidden_sha)
+        );
+
+        let visible_remote = "refs/remotes/origin/team/archive/old";
+        repo.update_ref(visible_remote.into(), hidden_sha.to_string())
+            .await
+            .unwrap();
+        assert!(
+            graph_commits(LogSource::All(filtered.clone()))
+                .await
+                .contains(&hidden_sha)
+        );
+        git.run(&["update-ref", "-d", visible_remote])
+            .await
+            .unwrap();
+
+        git.run(&["tag", "archive/keep", &hidden_sha.to_string()])
+            .await
+            .unwrap();
+        assert!(
+            graph_commits(LogSource::All(filtered))
+                .await
+                .contains(&hidden_sha)
+        );
+        git.run(&["tag", "-d", "archive/keep"]).await.unwrap();
+
+        git.run(&["symbolic-ref", "HEAD", "refs/heads/main"])
+            .await
+            .unwrap();
+        git.run(&["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"])
+            .await
+            .unwrap();
+        for name in [hidden_local, hidden_remote] {
+            git.run(&["update-ref", "-d", name]).await.unwrap();
+        }
 
         let no_refs = GraphRefFilter::new(GraphRefFilterOptions {
             local_branches: false,

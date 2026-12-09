@@ -11618,6 +11618,17 @@ fn log_source_to_proto(log_source: &LogSource) -> proto::GitLogSource {
                 local_branches: Some(filter.local_branches()),
                 remote_branches: Some(filter.remote_branches()),
                 tags: Some(filter.tags()),
+                selected_refs: filter
+                    .selected_refs()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                hidden_branch_prefixes: filter
+                    .hidden_branch_prefixes()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
                 additional_root: filter.additional_root().map(|root| root.to_string()),
             }),
             LogSource::Branch(branch) => proto::git_log_source::Source::Branch(branch.to_string()),
@@ -11639,7 +11650,9 @@ fn log_source_from_proto(log_source: proto::GitLogSource) -> Result<LogSource> {
                 local_branches: all.local_branches.unwrap_or(true),
                 remote_branches: all.remote_branches.unwrap_or(true),
                 tags: all.tags.unwrap_or(true),
-            });
+            })
+            .with_selected_refs(all.selected_refs.into_iter().map(SharedString::from))
+            .with_hidden_branch_prefixes(all.hidden_branch_prefixes);
             let filter = if let Some(root) = all.additional_root {
                 filter.with_additional_root(Oid::from_str(&root)?)
             } else {
@@ -12597,7 +12610,7 @@ mod tests {
                 local_branches: None,
                 remote_branches: None,
                 tags: None,
-                additional_root: None,
+                ..Default::default()
             })),
         })
         .expect("legacy log source should deserialize");
@@ -12620,6 +12633,8 @@ mod tests {
                 remote_branches: true,
                 tags: false,
             })
+            .with_selected_refs(["refs/remotes/origin/main".into()])
+            .with_hidden_branch_prefixes(["archive/*"])
             .with_additional_root(root),
         );
 

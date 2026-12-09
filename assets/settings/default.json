@@ -1921,6 +1921,8 @@
     },
     // Which refs to show in the git graph.
     "graph": {
+      // Branch prefixes to hide, e.g. ["archive/*", "backup/*"].
+      "hidden_branch_prefixes": [],
       // Whether to show local branches in the git graph.
       "show_local_branches": true,
       // Whether to show remote branches in the git graph.

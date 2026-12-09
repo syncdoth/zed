@@ -898,11 +898,12 @@ pub struct CommitViewSettingsContent {
 }
 
 #[with_fallible_options]
-#[derive(
-    Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize, JsonSchema, MergeFrom,
-)]
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize, JsonSchema, MergeFrom)]
 #[serde(rename_all = "snake_case")]
 pub struct GitGraphSettingsContent {
+    /// Branch name prefixes to hide from the graph and its searches. A trailing
+    /// wildcard is optional. Remote branches match after their remote name.
+    pub hidden_branch_prefixes: Option<Vec<String>>,
     /// Whether to show local branches in the git graph.
     ///
     /// Default: true

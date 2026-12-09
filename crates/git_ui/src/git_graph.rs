@@ -1612,12 +1612,13 @@ impl GitGraph {
     /// carrying over the user's manual branch selection (which is per-repo and
     /// persisted separately from the global ref-type toggles).
     fn filter_from_settings(selected_refs: Option<&[SharedString]>, cx: &App) -> GraphRefFilter {
-        let settings = ProjectSettings::get_global(cx).git.graph;
+        let settings = &ProjectSettings::get_global(cx).git.graph;
         GraphRefFilter::new(GraphRefFilterOptions {
             local_branches: settings.show_local_branches,
             remote_branches: settings.show_remote_branches,
             tags: settings.show_tags,
         })
+        .with_hidden_branch_prefixes(&settings.hidden_branch_prefixes)
         .with_selected_refs(selected_refs.into_iter().flatten().cloned())
     }
 
@@ -1642,7 +1643,7 @@ impl GitGraph {
     }
 
     fn toggle_graph_setting(setting: GraphSetting, cx: &mut App) {
-        let current = ProjectSettings::get_global(cx).git.graph;
+        let current = ProjectSettings::get_global(cx).git.graph.clone();
         update_settings_file(<dyn Fs>::global(cx), cx, move |settings, _| {
             let git_graph = settings
                 .git
@@ -1679,7 +1680,7 @@ impl GitGraph {
                 if !is_all {
                     return None;
                 }
-                let settings = ProjectSettings::get_global(cx).git.graph;
+                let settings = ProjectSettings::get_global(cx).git.graph.clone();
                 Some(ContextMenu::build(window, cx, move |menu, _window, _cx| {
                     menu.toggleable_entry(
                         "Show Local Branches",
@@ -1720,12 +1721,8 @@ impl GitGraph {
         let LogSource::All(filter) = &self.log_source else {
             return;
         };
-        let next = GraphRefFilter::new(GraphRefFilterOptions {
-            local_branches: filter.local_branches(),
-            remote_branches: filter.remote_branches(),
-            tags: filter.tags(),
-        })
-        .with_selected_refs(selected_refs.as_deref().into_iter().flatten().cloned());
+        let next =
+            filter.with_selected_refs(selected_refs.as_deref().into_iter().flatten().cloned());
         self.set_log_source(LogSource::All(next), cx);
     }
 
@@ -1763,14 +1760,7 @@ impl GitGraph {
             return LogSource::All(filter);
         }
 
-        LogSource::All(
-            GraphRefFilter::new(GraphRefFilterOptions {
-                local_branches: filter.local_branches(),
-                remote_branches: filter.remote_branches(),
-                tags: filter.tags(),
-            })
-            .with_selected_refs(normalized),
-        )
+        LogSource::All(filter.with_selected_refs(normalized))
     }
 
     fn normalize_branch_selection(
@@ -1787,14 +1777,23 @@ impl GitGraph {
     /// Label for the "Branches" dropdown trigger, reflecting the current
     /// selection.
     fn branch_dropdown_label(&self) -> SharedString {
-        match self.selected_refs() {
-            None => "All branches".into(),
-            Some([ref_name]) => ref_name
+        let LogSource::All(filter) = &self.log_source else {
+            return "All branches".into();
+        };
+        let Some(selected) = filter.selected_refs() else {
+            return "All branches".into();
+        };
+        let mut visible = selected.iter().filter(|name| !filter.hides_ref(name));
+        let Some(ref_name) = visible.next() else {
+            return "No visible branches".into();
+        };
+        match visible.count() {
+            0 => ref_name
                 .strip_prefix("refs/heads/")
                 .or_else(|| ref_name.strip_prefix("refs/remotes/"))
                 .unwrap_or(ref_name)
                 .into(),
-            Some(refs) => format!("{} branches", refs.len()).into(),
+            remaining => format!("{} branches", remaining + 1).into(),
         }
     }
 
@@ -1809,7 +1808,7 @@ impl GitGraph {
         bool,
         bool,
     ) {
-        let settings = ProjectSettings::get_global(cx).git.graph;
+        let settings = &ProjectSettings::get_global(cx).git.graph;
         let selected: std::collections::HashSet<SharedString> = self
             .selected_refs()
             .map(|refs| refs.iter().cloned().collect())
@@ -2377,7 +2376,15 @@ impl GitGraph {
         if branch == "HEAD" {
             return true;
         }
-        if remote_names.contains(branch) {
+        let is_remote = remote_names.contains(branch);
+        if filter.hides_branch(branch, is_remote)
+            || decoration.split_once(" -> ").is_some_and(|(_, target)| {
+                filter.hides_branch(target, remote_names.contains(target))
+            })
+        {
+            return false;
+        }
+        if is_remote {
             filter.remote_branches()
         } else {
             filter.local_branches()
@@ -6349,6 +6356,18 @@ mod tests {
     #[gpui::test]
     fn branch_picker_rows_contribute_to_popover_height(cx: &mut TestAppContext) {
         init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    content
+                        .git
+                        .get_or_insert_default()
+                        .graph
+                        .get_or_insert_default()
+                        .hidden_branch_prefixes = Some(vec!["archive/*".into()]);
+                });
+            })
+        });
         let cx = cx.add_empty_window();
         cx.draw(
             point(px(0.), px(0.)),
@@ -6382,6 +6401,15 @@ mod tests {
                     upstream: None,
                     most_recent_commit: None,
                 };
+                for name in ["refs/heads/archive/old", "refs/remotes/origin/archive/old"] {
+                    assert_eq!(
+                        measure(vec![Branch {
+                            ref_name: name.into(),
+                            ..branch.clone()
+                        }]),
+                        empty_height
+                    );
+                }
                 assert!(measure(vec![branch]) > empty_height);
                 div()
             },
@@ -9806,6 +9834,26 @@ mod tests {
         };
 
         assert!(GitGraph::should_show_ref("tag: v1", None, &remote_names,));
+
+        let hidden = filter(true, true, true).with_hidden_branch_prefixes(["sam/*"]);
+        for name in [
+            "HEAD -> sam/audio_encoder",
+            "origin/sam/audio_encoder",
+            "origin/HEAD -> origin/sam/audio_encoder",
+        ] {
+            assert!(!GitGraph::should_show_ref(
+                name,
+                Some(&hidden),
+                &remote_names
+            ));
+        }
+        for name in ["feature/sam/audio_encoder", "tag: sam/audio_encoder"] {
+            assert!(GitGraph::should_show_ref(
+                name,
+                Some(&hidden),
+                &remote_names
+            ));
+        }
 
         let hide_remote = filter(true, false, true);
         assert!(!GitGraph::should_show_ref(
