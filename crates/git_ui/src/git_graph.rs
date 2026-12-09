@@ -1540,6 +1540,7 @@ pub struct GitGraph {
     focus_handle: FocusHandle,
     search_state: SearchState,
     graph_data: GraphData,
+    refreshing_graph: bool,
     git_store: Entity<GitStore>,
     workspace: WeakEntity<Workspace>,
     context_menu: Option<GitGraphContextMenu>,
@@ -1576,9 +1577,7 @@ pub struct GitGraph {
 
 impl GitGraph {
     fn invalidate_state(&mut self, cx: &mut Context<Self>) {
-        if self.pending_select_sha.is_none() {
-            self.pending_select_sha = self.selected_commit_sha;
-        }
+        self.refreshing_graph = false;
         self.selected_entry_idx = None;
         self.hovered_entry_idx = None;
         self.graph_data.clear();
@@ -2042,15 +2041,13 @@ impl GitGraph {
         let graph_data_source = graph_data_source.unwrap_or_else(|| log_source.clone());
         let log_order = LogOrder::default();
 
-        cx.subscribe(&git_store, |this, _, event, cx| match event {
-            GitStoreEvent::RepositoryUpdated(updated_repo_id, repo_event, _) => {
-                if this.repo_id == *updated_repo_id {
-                    if let Some(repository) = this.get_repository(cx) {
-                        this.on_repository_event(repository, repo_event, cx);
-                    }
-                }
+        cx.subscribe_in(&git_store, window, |this, _, event, window, cx| {
+            if let GitStoreEvent::RepositoryUpdated(repo_id, event, _) = event
+                && *repo_id == this.repo_id
+                && let Some(repository) = this.get_repository(cx)
+            {
+                this.on_repository_event(repository, event, window, cx);
             }
-            _ => {}
         })
         .detach();
 
@@ -2155,6 +2152,7 @@ impl GitGraph {
             },
             workspace,
             graph_data: graph,
+            refreshing_graph: false,
             _commit_diff_task: None,
             context_menu: None,
             table_interaction_state,
@@ -2227,101 +2225,116 @@ impl GitGraph {
         &mut self,
         repository: Entity<Repository>,
         event: &RepositoryEvent,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
-        match event {
+        let finished = match event {
             RepositoryEvent::GraphEvent((source, order), event)
                 if source == &self.graph_data_source && order == &self.log_order =>
             {
-                match event {
-                    GitGraphEvent::FullyLoaded => {
-                        if let Some(oid) = self.pending_select_sha {
-                            let pending_sha_index = repository
-                                .read(cx)
-                                .get_graph_data(source.clone(), *order)
-                                .and_then(|data| data.commit_oid_to_index.get(&oid).copied());
-                            match pending_sha_index {
-                                Some(index) => {
-                                    self.select_entry(index, ScrollStrategy::Nearest, cx)
-                                }
-                                None => self.pending_selection_not_found(),
-                            }
-                        }
-                        let count = match self.graph_data.max_commit_count {
-                            AllCommitCount::FullyLoaded(count) | AllCommitCount::Loading(count) => {
-                                count
-                            }
-                            AllCommitCount::NotLoaded => 0,
-                        };
-                        self.graph_data.max_commit_count = AllCommitCount::FullyLoaded(count);
-                        cx.notify();
-                    }
-                    GitGraphEvent::LoadingError => {
-                        cx.notify();
-                    }
-                    GitGraphEvent::CountUpdated(commit_count) => {
-                        let old_count = self.graph_data.commits.len();
-
-                        if let Some(pending_selection_index) =
-                            repository.update(cx, |repository, cx| {
-                                let GraphDataResponse {
-                                    commits,
-                                    is_loading,
-                                    error: _,
-                                } = repository.graph_data(
-                                    source.clone(),
-                                    *order,
-                                    old_count..*commit_count,
-                                    cx,
-                                );
-                                self.graph_data.add_commits(commits);
-
-                                let pending_sha_index = self.pending_select_sha.and_then(|oid| {
-                                    repository.get_graph_data(source.clone(), *order).and_then(
-                                        |data| data.commit_oid_to_index.get(&oid).copied(),
-                                    )
-                                });
-
-                                if !is_loading && pending_sha_index.is_none() {
-                                    self.pending_selection_not_found();
-                                }
-
-                                pending_sha_index
-                            })
-                        {
-                            self.select_entry(pending_selection_index, ScrollStrategy::Nearest, cx);
-                        }
-
-                        cx.notify();
-                    }
-                }
+                matches!(
+                    event,
+                    GitGraphEvent::FullyLoaded | GitGraphEvent::LoadingError
+                )
             }
-            RepositoryEvent::TagsChanged => {
-                self.invalidate_state(cx);
-            }
-            RepositoryEvent::HeadChanged | RepositoryEvent::BranchListChanged => {
+            RepositoryEvent::TagsChanged
+            | RepositoryEvent::HeadChanged
+            | RepositoryEvent::BranchListChanged
+            | RepositoryEvent::StashEntriesChanged => {
                 if matches!(event, RepositoryEvent::BranchListChanged) {
-                    let repository_snapshot = repository.read(cx).snapshot();
-                    self.normalize_branch_selection(&repository_snapshot, cx);
+                    let snapshot = repository.read(cx).snapshot();
+                    self.normalize_branch_selection(&snapshot, cx);
                 }
-                // Only invalidate if we scanned atleast once,
-                // meaning we are not inside the initial repo loading state
-                // NOTE: this fixes an loading performance regression
-                if repository.read(cx).scan_id > 1 {
-                    self.invalidate_state(cx);
+                let scan_id = repository.read(cx).scan_id;
+                match event {
+                    RepositoryEvent::HeadChanged | RepositoryEvent::BranchListChanged
+                        if scan_id <= 1 =>
+                    {
+                        return;
+                    }
+                    RepositoryEvent::StashEntriesChanged
+                        if scan_id <= 2 || !matches!(self.log_source, LogSource::All(_)) =>
+                    {
+                        return;
+                    }
+                    _ => {}
                 }
+                self.refreshing_graph = true;
+                repository.update(cx, |repo, cx| {
+                    !repo
+                        .graph_data(self.graph_data_source.clone(), self.log_order, 0..0, cx)
+                        .is_loading
+                })
             }
-            RepositoryEvent::StashEntriesChanged
-                if matches!(self.log_source, LogSource::All(_)) =>
+            _ => return,
+        };
+
+        if self.refreshing_graph {
+            let table = self.table_interaction_state.read(cx);
+            let row_height = Self::row_height(window, cx);
+            let offset = table.scroll_offset();
+            let top_row = (-offset.y / row_height).floor() as usize;
+            let viewport_rows =
+                (table.scroll_handle.viewport().size.height / row_height).ceil() as usize;
+            let Some(data) = repository
+                .read(cx)
+                .get_graph_data(self.graph_data_source.clone(), self.log_order)
+            else {
+                return;
+            };
+            let new_row = if offset.y >= px(0.) {
+                Some(0)
+            } else {
+                self.graph_data
+                    .commits
+                    .get(top_row)
+                    .and_then(|commit| data.commit_oid_to_index.get(&commit.data.sha).copied())
+            };
+            // Keep the previous rows interactive until the replacement contains the viewport.
+            // Otherwise the uniform list clamps the scroll offset to the first partial batch.
+            if !finished
+                && new_row.is_none_or(|row| {
+                    row.saturating_add(viewport_rows + 1) > data.commit_data.len()
+                })
             {
-                // Stash entries initial's scan id is 2, so we don't want to invalidate the graph before that
-                if repository.read(cx).scan_id > 2 {
-                    self.invalidate_state(cx);
-                }
+                return;
             }
-            RepositoryEvent::GraphEvent(_, _) => {}
-            _ => {}
+            let new_row = new_row.unwrap_or(top_row);
+            table.set_scroll_offset(point(
+                offset.x,
+                offset.y + row_height * (top_row as f32 - new_row as f32),
+            ));
+            self.invalidate_state(cx);
         }
+
+        let Some(data) = repository
+            .read(cx)
+            .get_graph_data(self.graph_data_source.clone(), self.log_order)
+        else {
+            return;
+        };
+        if let Some(commits) = data.commit_data.get(self.graph_data.commits.len()..) {
+            self.graph_data.add_commits(commits);
+        }
+        if finished {
+            self.graph_data.max_commit_count =
+                AllCommitCount::FullyLoaded(self.graph_data.commits.len());
+        }
+        if let Some(sha) = self.pending_select_sha {
+            if let Some(&index) = data.commit_oid_to_index.get(&sha) {
+                self.select_entry(index, ScrollStrategy::Nearest, cx);
+            } else if finished {
+                self.pending_selection_not_found();
+            }
+        } else if self.selected_entry_idx.is_none()
+            && let Some(sha) = self.selected_commit_sha
+        {
+            self.selected_entry_idx = data.commit_oid_to_index.get(&sha).copied();
+            if finished && self.selected_entry_idx.is_none() {
+                self.clear_selection();
+            }
+        }
+        cx.notify();
     }
 
     fn fetch_initial_graph_data(&mut self, cx: &mut App) {
@@ -3203,6 +3216,10 @@ impl GitGraph {
 
     pub fn select_commit_by_sha(&mut self, sha: impl TryInto<Oid>, cx: &mut Context<Self>) {
         fn inner(this: &mut GitGraph, oid: Oid, cx: &mut Context<GitGraph>) {
+            if this.refreshing_graph {
+                this.pending_select_sha = Some(oid);
+                return;
+            }
             let Some(selected_repository) = this.get_repository(cx) else {
                 return;
             };
@@ -4874,6 +4891,9 @@ impl GitGraph {
     }
 
     fn commit_count_and_loading_state(&mut self, cx: &mut Context<Self>) -> (usize, bool) {
+        if self.refreshing_graph {
+            return (self.graph_data.commits.len(), true);
+        }
         match self.graph_data.max_commit_count {
             AllCommitCount::FullyLoaded(count) => (count, false),
             AllCommitCount::Loading(count) => {
@@ -7331,6 +7351,43 @@ mod tests {
     fn selected_row_sha(graph: &GitGraph) -> Option<Oid> {
         let index = graph.selected_entry_idx?;
         Some(graph.graph_data.commits.get(index)?.data.sha)
+    }
+
+    #[gpui::test]
+    async fn test_checkout_preserves_scrolled_commit_and_partial_row(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let mut history: Vec<_> = (1..=120).rev().map(test_oid).collect();
+        let (project, graph, cx) = open_git_graph_with_history(&fs, &history, cx).await;
+
+        graph.update(cx, |graph, cx| {
+            graph.select_entry(0, ScrollStrategy::Nearest, cx)
+        });
+        reload_git_graph(&project, &graph, cx).await;
+        let row_height = graph.update_in(cx, |graph, window, cx| {
+            let height = GitGraph::row_height(window, cx);
+            graph
+                .table_interaction_state
+                .read(cx)
+                .set_scroll_offset(point(px(0.), -height * 60.5));
+            height
+        });
+        history.insert(0, test_oid(121));
+        set_linear_history(&fs, &history);
+        reload_git_graph(&project, &graph, cx).await;
+        cx.draw(
+            point(px(0.), px(0.)),
+            gpui::size(px(1200.), px(800.)),
+            |_, _| graph.clone().into_any_element(),
+        );
+
+        graph.read_with(&*cx, |graph, cx| {
+            assert_eq!(selected_row_sha(graph), Some(test_oid(120)));
+            assert_eq!(
+                graph.table_interaction_state.read(cx).scroll_offset().y,
+                -row_height * 61.5
+            );
+        });
     }
 
     #[gpui::test]
